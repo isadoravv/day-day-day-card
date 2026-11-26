@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Day day day — démo</title>
+<style>
+  html, body { margin: 0; background: #EFE9F4; }
+  @media (prefers-color-scheme: dark) { html, body { background: #14121A; } }
+  main { max-width: 520px; margin: 0 auto; padding: 12px 8px 40px; }
+  .note { font: 600 12.5px/1.4 Nunito, system-ui, sans-serif; color: #8C869A; text-align: center; padding: 10px 16px 0; }
+</style>
+</head>
+<body>
+<main>
+  <day-day-day-card id="card"></day-day-day-card>
+  <p class="note">Démo avec des fausses données : rien n'est enregistré. Appui long sur une tâche pour la glisser, appui court pour l'ouvrir.</p>
+</main>
+<script src="mock.js"></script>
+<script src="../day-day-day-card.js"></script>
+<script>
+  const card = document.getElementById('card');
+  card.setConfig({ entity: 'todo.mes_taches', calendars: ['calendar.perso'], evening_hour: 0, ai_task_entity: 'ai_task.demo' });
+  card.hass = window.mockHass;
+</script>
+</body>
+</html>
