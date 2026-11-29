@@ -2,9 +2,9 @@
  * Day day day — carte Home Assistant
  * Planifier ses journées en douceur : une réserve de tâches, des jours en cartes,
  * l'agenda Google, un minuteur de concentration et zéro culpabilité.
- * v0.1.0 — MIT
+ * v0.2.0 — MIT
  */
-const JD_VERSION = '0.1.0';
+const JD_VERSION = '0.2.0';
 
 const JD_DEFAULT_TAGS = [
   { id: 'jardin',   label: 'Jardin / dehors', icon: '🌿', color: '#9BD3A8' },
@@ -23,7 +23,7 @@ const JD_DEFAULT_TAGS = [
 
 const JD_PRESETS = [
   { id: 'prio',    label: '🔥 Urgent & important', test: (t) => t.u && t.i },
-  { id: 'rapide',  label: '⚡ Rapide (≤ 15 min)',   test: (t) => (t.d || 0) <= 15 },
+  { id: 'rapide',  label: '⚡ Rapide (≤ 15 min)',   test: (t) => (t.dur || 0) <= 15 },
   { id: 'doux',    label: "🔋 Peu d'énergie",       test: (t) => t.t.includes('calme') },
   { id: 'dehors',  label: '🌿 Dehors',              test: (t) => t.t.includes('jardin') || t.t.includes('sortie') },
   { id: 'pasordi', label: "🛋️ Loin de l'ordi",      test: (t) => !t.t.includes('ordi') },
@@ -74,18 +74,64 @@ function buildDesc(notes, meta) {
   if (meta.day) c.day = meta.day;
   if (meta.done) c.done = meta.done;
   if (meta.s && meta.s.length) c.s = meta.s;
+  if (meta.r) c.r = meta.r;                       // répétition : 'd' (tous les jours) ou [0..6] (jours de la semaine, 0 = dimanche)
+  if (meta.r && meta.m) c.m = meta.m;             // moment de la journée
+  if (meta.r && meta.h && Object.keys(meta.h).length) c.h = meta.h; // historique court : { 'AAAA-MM-JJ': 1 fait | 0 sauté }
   return (notes && notes.trim() ? notes.trim() + '\n\n' : '') + 'ddd:' + JSON.stringify(c);
+}
+const stepsSum = (s) => s.reduce((a, x) => a + (Number(x.d) || 0), 0);
+function normRep(r) {
+  if (r === 'd') return 'd';
+  if (Array.isArray(r)) { const a = r.map(Number).filter((x) => x >= 0 && x <= 6); return a.length ? a : null; }
+  return null;
 }
 function normItem(it) {
   const { meta, notes } = parseDesc(it.description);
+  const r = normRep(meta.r);
+  const s = Array.isArray(meta.s) ? meta.s.filter((x) => x && typeof x.n === 'string') : [];
+  const d = Number(meta.d) || 0;
+  const sum = stepsSum(s);
   return {
-    uid: it.uid, summary: it.summary || '(sans titre)', done: it.status === 'completed', notes,
-    d: Number(meta.d) || 0, u: !!meta.u, i: !!meta.i, t: Array.isArray(meta.t) ? meta.t : [],
-    day: meta.day || null, doneDay: meta.done || null, s: Array.isArray(meta.s) ? meta.s : [], meta,
+    uid: it.uid, summary: it.summary || '(sans titre)', notes,
+    // une routine n'est jamais « terminée » : son état dépend du jour (voir h)
+    done: !r && it.status === 'completed',
+    d, dur: d || sum, dAuto: !d && sum > 0,
+    u: !!meta.u, i: !!meta.i, t: Array.isArray(meta.t) ? meta.t : [],
+    day: r ? null : (meta.day || null), doneDay: meta.done || null, s,
+    r, rt: !!r, m: r ? (meta.m || null) : null, h: r && meta.h && typeof meta.h === 'object' ? meta.h : {}, meta,
   };
 }
+/* une routine vue un jour donné : faite ou pas, étapes cochées ce jour-là seulement */
+const occursOn = (t, k) => t.r === 'd' || (Array.isArray(t.r) && t.r.includes(parseYmd(k).getDay()));
+function routineOn(t, k) {
+  return { ...t, rday: k, done: t.h[k] === 1, s: t.s.map((x) => ({ ...x, ok: x.ok === k ? 1 : undefined })) };
+}
+function pruneHist(h) {
+  const lim = ymd(addDays(new Date(), -14));
+  return Object.fromEntries(Object.entries(h).filter(([k]) => k >= lim));
+}
+const stepOk = (t, x) => (t.rt ? x.ok === 1 : !!x.ok);
 const prioScore = (t) => (t.u && t.i ? 0 : t.i ? 1 : t.u ? 2 : 3);
-const sortTasks = (a, b) => (a.done - b.done) || (prioScore(a) - prioScore(b)) || ((a.d || 999) - (b.d || 999)) || a.summary.localeCompare(b.summary);
+const sortTasks = (a, b) => (a.done - b.done) || (prioScore(a) - prioScore(b)) || ((a.dur || 999) - (b.dur || 999)) || a.summary.localeCompare(b.summary);
+const JD_MOMENTS = [
+  { id: 'matin', label: 'Matin', icon: '🌅' },
+  { id: 'midi',  label: 'Midi', icon: '☀️' },
+  { id: 'aprem', label: 'Après-midi', icon: '🌤️' },
+  { id: 'soir',  label: 'Soir', icon: '🌙' },
+];
+const momentIdx = (m) => { const i = JD_MOMENTS.findIndex((x) => x.id === m); return i < 0 ? 9 : i; };
+const sortRoutines = (a, b) => (momentIdx(a.m) - momentIdx(b.m)) || a.summary.localeCompare(b.summary);
+const JD_WEEK = [1, 2, 3, 4, 5, 6, 0]; // lundi → dimanche
+function repLabel(r) {
+  if (r === 'd') return 'Tous les jours';
+  if (!Array.isArray(r)) return '';
+  const a = [...r].sort((x, y) => JD_WEEK.indexOf(x) - JD_WEEK.indexOf(y));
+  if (a.length === 7) return 'Tous les jours';
+  if (a.join() === '1,2,3,4,5') return 'En semaine';
+  if (a.join() === '6,0') return 'Le week-end';
+  if (a.length === 1) return `Le ${JD_DAYS[a[0]]}`;
+  return a.map((x) => JD_DAYS_S[x]).join(' ');
+}
 
 /* ---------- la carte ---------- */
 class DayDayDayCard extends HTMLElement {
@@ -104,6 +150,8 @@ class DayDayDayCard extends HTMLElement {
     this._onPointerUp = this._onPointerUp.bind(this);
     this.shadowRoot.addEventListener('click', (e) => this._onClick(e));
     this.shadowRoot.addEventListener('input', (e) => this._onInput(e));
+    this.shadowRoot.addEventListener('change', (e) => { if (e.target.dataset && e.target.dataset.f === 'step-d' && this._sheet) this._render(); });
+    this.shadowRoot.addEventListener('keydown', (e) => this._onKey(e));
     this.shadowRoot.addEventListener('pointerdown', this._onPointerDown);
     this.shadowRoot.addEventListener('contextmenu', (e) => { if (e.target.closest && e.target.closest('.task')) e.preventDefault(); });
     this.addEventListener('touchmove', (e) => { if (this._drag) e.preventDefault(); }, { passive: false });
@@ -131,7 +179,11 @@ class DayDayDayCard extends HTMLElement {
       preset: null,
       tagFilter: {},
       moreF: false,
+      soloStock: false,          // réserve en mode « Juste aujourd'hui » : fermée par défaut
+      rtOpen: false,             // section « Mes routines »
+      openSubs: new Set(),       // étapes dépliées sur place (clé uid|jour)
     };
+    this._allDone = null;        // proposition « tout est coché, marquer comme fait ? » (clé uid|jour)
     this._timer = lsGet(this._k + 'timer', null);
     this._render();
   }
@@ -203,8 +255,14 @@ class DayDayDayCard extends HTMLElement {
     const tasks = this._items.map(normItem);
     const keys = [];
     for (let i = -1; i < this._config.days; i++) keys.push(ymd(addDays(now, i)));
-    const byDay = Object.fromEntries(keys.map((k) => [k, { tasks: [], events: [], allDay: [] }]));
+    const byDay = Object.fromEntries(keys.map((k) => [k, { tasks: [], routines: [], events: [], allDay: [] }]));
     tasks.forEach((t) => {
+      if (t.rt) {
+        keys.forEach((k) => {
+          if (k < today ? t.h[k] === 1 : occursOn(t, k) && t.h[k] !== 0) byDay[k].routines.push(routineOn(t, k));
+        });
+        return;
+      }
       const k = t.done ? (t.doneDay || t.day) : (t.day && t.day >= today ? t.day : null);
       if (k && byDay[k]) byDay[k].tasks.push(t);
     });
@@ -219,9 +277,10 @@ class DayDayDayCard extends HTMLElement {
         if (byDay[k]) byDay[k].events.push({ ...ev, _s: s, _e: e, _min: Math.max(0, (e - s) / 60000) });
       }
     });
-    keys.forEach((k) => { byDay[k].tasks.sort(sortTasks); byDay[k].events.sort((a, b) => a._s - b._s); });
-    const stock = tasks.filter((t) => !t.done && (!t.day || t.day < today)).sort(sortTasks);
-    return { now, today, keys, byDay, stock, tasks };
+    keys.forEach((k) => { byDay[k].tasks.sort(sortTasks); byDay[k].routines.sort(sortRoutines); byDay[k].events.sort((a, b) => a._s - b._s); });
+    const stock = tasks.filter((t) => !t.rt && !t.done && (!t.day || t.day < today)).sort(sortTasks);
+    const routines = tasks.filter((t) => t.rt).sort(sortRoutines);
+    return { now, today, keys, byDay, stock, routines, tasks };
   }
 
   _filteredStock(stock) {
@@ -272,19 +331,72 @@ class DayDayDayCard extends HTMLElement {
 
   _plan(uid, day) { this._update(uid, { meta: { day: day || null } }); }
 
-  _toggleDone(uid) {
-    const t = normItem(this._raw(uid));
-    if (t.done) { this._update(uid, { done: false, meta: { done: null } }); return; }
-    if (this._timer && this._timer.uid === uid) this._stopTimer(false);
-    this._update(uid, { done: true, meta: { done: ymd(new Date()) } });
+  _cheer() {
     this._toast(JD_CHEERS[Math.floor(Math.random() * JD_CHEERS.length)]);
     if (navigator.vibrate) navigator.vibrate([12, 40, 12]);
   }
 
+  _timerOn(uid, day) { const tm = this._timer; return !!tm && tm.uid === uid && (!day || !tm.day || tm.day === day); }
+
+  /* day : le jour concerné (utile pour les routines, faites jour par jour) */
+  _toggleDone(uid, day) {
+    const it = this._raw(uid); if (!it) return;
+    const t = normItem(it);
+    this._allDone = null;
+    if (t.rt) {
+      const k = day || ymd(new Date());
+      const h = { ...t.h };
+      if (h[k] === 1) { delete h[k]; this._update(uid, { meta: { h: pruneHist(h) } }); return; }
+      h[k] = 1;
+      if (this._timerOn(uid, k)) this._stopTimer(false);
+      this._update(uid, { meta: { h: pruneHist(h) } });
+      this._cheer();
+      return;
+    }
+    if (t.done) { this._update(uid, { done: false, meta: { done: null } }); return; }
+    if (this._timerOn(uid)) this._stopTimer(false);
+    this._update(uid, { done: true, meta: { done: ymd(new Date()) } });
+    this._cheer();
+  }
+
+  /* « Pas aujourd'hui » : la routine disparaît de ce jour, sans rien de « raté » */
+  _skip(uid, day, undo) {
+    const it = this._raw(uid); if (!it) return;
+    const t = normItem(it); if (!t.rt) return;
+    const k = day || ymd(new Date());
+    const h = { ...t.h };
+    if (undo) delete h[k]; else h[k] = 0;
+    if (!undo && this._timerOn(uid, k)) this._stopTimer(false);
+    this._update(uid, { meta: { h: pruneHist(h) } });
+    this._toast(undo ? '🔁 Elle est de retour' : (k === ymd(new Date()) ? '🌿 Pas aujourd’hui, c’est noté' : '🌿 Pas ce jour-là, c’est noté'));
+  }
+
+  /* cocher une étape ; pour une routine, la coche ne vaut que pour ce jour */
+  _toggleStep(uid, i, day) {
+    const it = this._raw(uid); if (!it) return;
+    const t = normItem(it);
+    const k = day || ymd(new Date());
+    const s = t.s.map((x, j) => {
+      if (j !== i) return x;
+      const on = t.rt ? x.ok === k : !!x.ok;
+      return { ...x, ok: on ? undefined : (t.rt ? k : 1) };
+    });
+    const view = t.rt ? routineOn({ ...t, s }, k) : { ...t, s };
+    const key = `${uid}|${t.rt ? k : ''}`;
+    const all = view.s.length && view.s.every((x) => stepOk(view, x));
+    this._allDone = all && !view.done ? key : (this._allDone === key ? null : this._allDone);
+    this._update(uid, { meta: { s } });
+    if (all && !view.done) {
+      this._toast('🎉 Toutes les étapes sont faites !');
+      if (navigator.vibrate) navigator.vibrate([15, 50, 15, 50, 30]);
+    }
+  }
+
   /* ---------- minuteur de concentration ---------- */
-  _startTimer(uid, minutes) {
-    this._timer = { uid, start: Date.now(), dur: Math.max(1, minutes) * 60000, paused: null };
+  _startTimer(uid, minutes, day, step) {
+    this._timer = { uid, day: day || null, step: step === undefined || step === null || step === '' ? null : Number(step), start: Date.now(), dur: Math.max(1, minutes) * 60000, paused: null };
     lsSet(this._k + 'timer', this._timer);
+    if (!this._ui.focus) this._ui.soloStock = false;
     this._ui.focus = true; lsSet(this._k + 'focus', true);
     this._sheet = null;
     this._render();
@@ -330,8 +442,11 @@ class DayDayDayCard extends HTMLElement {
 
   /* ---------- découpage IA (optionnel) ---------- */
   async _aiSplit(uid) {
-    const t = normItem(this._raw(uid));
-    if (!this._config.ai_task_entity) return;
+    if (!this._config.ai_task_entity || !this._sheet) return;
+    const inForm = this._sheet.type === 'form';
+    const f = inForm ? this._sheet.form : null;
+    const t = inForm ? { summary: f.summary.trim(), notes: f.notes } : normItem(this._raw(uid));
+    if (!t.summary) { this._toast('Donne d’abord un petit nom à ta tâche'); return; }
     this._sheet.aiBusy = true; this._render();
     try {
       const res = await this._hass.callService('ai_task', 'generate_data', {
@@ -341,7 +456,8 @@ class DayDayDayCard extends HTMLElement {
       }, undefined, false, true);
       const txt = (res && res.response && res.response.data) || '';
       const steps = String(txt).split('\n').map((l) => l.replace(/^[\s\-*•\d.)]+/, '').trim()).filter(Boolean).slice(0, 8);
-      if (steps.length) this._update(uid, { meta: { s: [...t.s, ...steps.map((n) => ({ n }))] } });
+      if (steps.length && inForm) f.s.push(...steps.map((n) => ({ n })));
+      else if (steps.length) this._update(uid, { meta: { s: [...t.s, ...steps.map((n) => ({ n }))] } });
       else this._toast("L'IA n'a rien proposé, essaie de reformuler la tâche");
     } catch (e) { this._toast("Le découpage n'a pas marché"); }
     if (this._sheet) this._sheet.aiBusy = false;
@@ -349,20 +465,31 @@ class DayDayDayCard extends HTMLElement {
   }
 
   /* ---------- interactions ---------- */
+  _stockIsOpen() { return this._ui.focus ? this._ui.soloStock : this._ui.stockOpen; }
+  _setStock(open) {
+    if (this._ui.focus) this._ui.soloStock = open;
+    else { this._ui.stockOpen = open; lsSet(this._k + 'stockOpen', open); }
+  }
+
   _onClick(e) {
     const a = e.target.closest('[data-act]');
     if (this._justDragged) return;
     if (!a) {
       const task = e.target.closest('.task[data-uid]');
-      if (task && !task.classList.contains('ghost')) { this._sheet = { type: 'task', uid: task.dataset.uid }; this._render(); }
+      if (task && !task.classList.contains('ghost')) { this._sheet = { type: 'task', uid: task.dataset.uid, day: task.dataset.day || null }; this._render(); }
       return;
     }
-    const act = a.dataset.act, uid = a.dataset.uid, v = a.dataset.v;
+    const act = a.dataset.act, uid = a.dataset.uid, v = a.dataset.v, day = a.dataset.day || null;
     const f = this._sheet && this._sheet.form;
+    const today = ymd(new Date());
     switch (act) {
-      case 'toggle': this._toggleDone(uid); break;
-      case 'focus': this._ui.focus = !this._ui.focus; lsSet(this._k + 'focus', this._ui.focus); this._firstScroll = true; this._render(); break;
-      case 'stock': this._ui.stockOpen = !this._ui.stockOpen; lsSet(this._k + 'stockOpen', this._ui.stockOpen); this._render(); break;
+      case 'toggle': this._toggleDone(uid, day); break;
+      case 'focus':
+        this._ui.focus = !this._ui.focus; lsSet(this._k + 'focus', this._ui.focus);
+        this._ui.soloStock = false; this._firstScroll = true; this._render(); break;
+      case 'stock': this._setStock(!this._stockIsOpen()); this._render(); break;
+      case 'stock-open': this._setStock(true); this._scrollStock = true; this._render(); break;
+      case 'rt-open': this._ui.rtOpen = !this._ui.rtOpen; this._render(); break;
       case 'preset': this._ui.preset = this._ui.preset === v ? null : v; this._render(); break;
       case 'tagf': {
         const cur = this._ui.tagFilter[v];
@@ -373,45 +500,74 @@ class DayDayDayCard extends HTMLElement {
       case 'clearf': this._ui.preset = null; this._ui.tagFilter = {}; this._render(); break;
       case 'close': this._sheet = null; this._render(); break;
       case 'plan': this._sheet = null; this._plan(uid, v || null); this._toast(v ? `🗓️ Prévu ${this._dayLabel(v).toLowerCase()}` : '🧺 Rangée dans la réserve'); break;
-      case 'done': this._toggleDone(uid); this._sheet = null; this._render(); break;
+      case 'done': this._toggleDone(uid, day); this._sheet = null; this._render(); break;
+      case 'skip': this._skip(uid, day, false); this._sheet = null; this._render(); break;
+      case 'unskip': this._skip(uid, day, true); this._sheet = null; this._render(); break;
       case 'del': if (this._sheet.confirmDel) { this._remove(uid); this._sheet = null; } else { this._sheet.confirmDel = true; } this._render(); break;
       case 'edit': this._openForm(uid); break;
-      case 'new': this._openForm(null, v); break;
-      case 'f-dur': f.d = Number(v); this._render(); break;
+      case 'new': this._openForm(null, v, a.dataset.rt === '1'); break;
+      /* formulaire */
+      case 'f-dur': f.d = Number(v); f.dAuto = false; this._render(); break;
+      case 'f-dauto': f.dAuto = true; this._render(); break;
       case 'f-u': f.u = !f.u; this._render(); break;
       case 'f-i': f.i = !f.i; this._render(); break;
       case 'f-tag': f.t = f.t.includes(v) ? f.t.filter((x) => x !== v) : [...f.t, v]; this._render(); break;
       case 'f-day': f.day = v || null; this._render(); break;
-      case 'f-save': this._saveForm(); break;
-      case 'sub-toggle': {
-        const t = normItem(this._raw(uid)); const s = t.s.map((x, i) => (i === Number(v) ? { ...x, ok: x.ok ? undefined : 1 } : x));
-        this._update(uid, { meta: { s } }); break;
+      case 'f-rep': f.r = v || null; this._render(); break;
+      case 'f-wd': { const n = Number(v); f.wd = f.wd.includes(n) ? f.wd.filter((x) => x !== n) : [...f.wd, n]; this._render(); break; }
+      case 'f-mom': f.m = v || null; this._render(); break;
+      case 'f-sadd': this._formAddStep(); break;
+      case 'f-sdel': f.s.splice(Number(v), 1); this._render(); break;
+      case 'f-sup': case 'f-sdown': {
+        const i = Number(v), j = act === 'f-sup' ? i - 1 : i + 1;
+        if (j >= 0 && j < f.s.length) { [f.s[i], f.s[j]] = [f.s[j], f.s[i]]; this._render(); }
+        break;
       }
+      case 'f-save': this._saveForm(); break;
+      /* étapes */
+      case 'sub-open': {
+        const key = `${uid}|${day || ''}`;
+        if (this._ui.openSubs.has(key)) this._ui.openSubs.delete(key); else this._ui.openSubs.add(key);
+        this._render(); break;
+      }
+      case 'sub-toggle': this._toggleStep(uid, Number(v), day); break;
       case 'sub-del': { const t = normItem(this._raw(uid)); this._update(uid, { meta: { s: t.s.filter((_, i) => i !== Number(v)) } }); break; }
       case 'sub-add': {
         const inp = this.shadowRoot.querySelector('.sub-input'); const n = inp && inp.value.trim();
-        if (n) { const t = normItem(this._raw(uid)); this._update(uid, { meta: { s: [...t.s, { n }] } }); }
+        if (n) { const t = normItem(this._raw(uid)); inp.value = ''; this._update(uid, { meta: { s: [...t.s, { n }] } }); }
         break;
       }
+      case 'all-done': this._allDone = null; this._toggleDone(uid, day); if (this._sheet && this._sheet.type === 'task') this._sheet = null; this._render(); break;
+      case 'all-no': this._allDone = null; this._toast('👍 Comme tu veux'); this._render(); break;
       case 'ai': this._aiSplit(uid); break;
-      case 'timer': this._startTimer(uid, Number(v)); break;
+      /* minuteur */
+      case 'timer': this._startTimer(uid, Number(v), day, a.dataset.step); break;
+      case 'step-next': {
+        const tm = this._timer; if (!tm) break;
+        tm.step = null; lsSet(this._k + 'timer', tm);
+        this._toggleStep(tm.uid, Number(v), tm.day);
+        break;
+      }
       case 't-pause': this._pauseTimer(); break;
       case 't-stop': this._stopTimer(); break;
       case 't-more': if (this._timer) { this._timer.dur += 5 * 60000; this._timer.rang = false; lsSet(this._k + 'timer', this._timer); this._render(); } break;
       case 'eve-go': {
-        lsSet(this._k + 'eve', ymd(new Date()));
+        lsSet(this._k + 'eve', today);
         this._ui.focus = false; this._ui.stockOpen = true; lsSet(this._k + 'focus', false); lsSet(this._k + 'stockOpen', true);
         this._scrollTo = ymd(addDays(new Date(), 1)); this._render(); break;
       }
-      case 'eve-no': lsSet(this._k + 'eve', ymd(new Date())); this._toast('🌙 Repose-toi bien'); this._render(); break;
+      case 'eve-no': lsSet(this._k + 'eve', today); this._toast('🌙 Repose-toi bien'); this._render(); break;
       case 'pick': {
-        const m = this._model(); const pool = this._filteredStock(m.stock);
-        const small = pool.filter((t) => (t.d || 15) <= 20);
-        const src = (small.length ? small : pool);
-        if (!src.length) { this._toast('La réserve est vide 🌿'); break; }
-        const best = src.filter((t) => prioScore(t) === prioScore(src[0]));
+        const m = this._model();
+        const rts = (m.byDay[today] ? m.byDay[today].routines : []).filter((t) => !t.done);
+        const pool = [...this._filteredStock(m.stock), ...rts];
+        const small = pool.filter((t) => (t.dur || 15) <= 20);
+        const src = small.length ? small : pool;
+        if (!src.length) { this._toast('Rien à proposer pour l’instant 🌿'); break; }
+        const top = Math.min(...src.map(prioScore));
+        const best = src.filter((t) => prioScore(t) === top);
         const pick = best[Math.floor(Math.random() * best.length)];
-        this._sheet = { type: 'task', uid: pick.uid, suggested: true }; this._render(); break;
+        this._sheet = { type: 'task', uid: pick.uid, day: pick.rt ? today : null, suggested: true }; this._render(); break;
       }
       default: break;
     }
@@ -420,18 +576,42 @@ class DayDayDayCard extends HTMLElement {
   _onInput(e) {
     const f = this._sheet && this._sheet.form;
     if (!f) return;
-    const k = e.target.dataset.f;
+    const k = e.target.dataset.f, i = Number(e.target.dataset.i);
     if (k === 'summary') f.summary = e.target.value;
     if (k === 'notes') f.notes = e.target.value;
-    if (k === 'dmin') f.d = Number(e.target.value) || 0;
+    if (k === 'dmin') { f.d = Number(e.target.value) || 0; f.dAuto = false; }
+    if (k === 'newstep') f.newStep = e.target.value;
+    if (k === 'step-n' && f.s[i]) f.s[i].n = e.target.value;
+    if (k === 'step-d' && f.s[i]) { const n = Number(e.target.value) || 0; if (n) f.s[i].d = n; else delete f.s[i].d; }
   }
 
-  _openForm(uid, day) {
+  _onKey(e) {
+    if (e.key !== 'Enter' || !e.target.dataset) return;
+    if (e.target.dataset.f === 'newstep') { e.preventDefault(); this._formAddStep(); }
+    else if (e.target.classList.contains('sub-input')) {
+      e.preventDefault();
+      const b = this.shadowRoot.querySelector('[data-act="sub-add"]'); if (b) b.click();
+    }
+  }
+
+  _formAddStep() {
+    const f = this._sheet && this._sheet.form; if (!f) return;
+    const n = (f.newStep || '').trim();
+    if (!n) return;
+    f.s.push({ n }); f.newStep = '';
+    this._render();
+    const inp = this.shadowRoot.querySelector('[data-f="newstep"]'); if (inp) inp.focus({ preventScroll: true });
+  }
+
+  _openForm(uid, day, routine) {
     const t = uid ? normItem(this._raw(uid)) : null;
+    const rep = (r) => ({ r: r === 'd' ? 'd' : r ? 'w' : null, wd: Array.isArray(r) ? [...r] : [] });
     this._sheet = {
       type: 'form', uid,
-      form: t ? { summary: t.summary, notes: t.notes, d: t.d || 15, u: t.u, i: t.i, t: [...t.t], day: t.done ? null : t.day }
-        : { summary: '', notes: '', d: 15, u: false, i: false, t: [], day: day || null },
+      form: t ? { summary: t.summary, notes: t.notes, d: t.d || 15, dAuto: !t.d, u: t.u, i: t.i, t: [...t.t], day: t.done ? null : t.day,
+        ...rep(t.r), m: t.m, s: t.s.map((x) => ({ ...x })), newStep: '', wasRt: t.rt }
+        : { summary: '', notes: '', d: 15, dAuto: true, u: false, i: false, t: [], day: routine ? null : (day || null),
+          r: routine ? 'd' : null, wd: [], m: null, s: [], newStep: '', wasRt: false },
     };
     this._render();
     setTimeout(() => { const i = this.shadowRoot.querySelector('[data-f="summary"]'); if (i && !uid) i.focus(); }, 50);
@@ -440,9 +620,26 @@ class DayDayDayCard extends HTMLElement {
   _saveForm() {
     const s = this._sheet, f = s.form;
     if (!f.summary.trim()) { this._toast('Donne un petit nom à ta tâche'); return; }
-    const meta = { d: f.d, u: f.u, i: f.i, t: f.t, day: f.day };
-    if (s.uid) this._update(s.uid, { summary: f.summary, notes: f.notes, meta });
-    else { this._add(f.summary.trim(), meta, f.notes); this._toast('🌱 Ajoutée'); }
+    if (f.r === 'w' && !f.wd.length) { this._toast('Choisis au moins un jour pour la répétition'); return; }
+    if ((f.newStep || '').trim()) f.s.push({ n: f.newStep.trim() });
+    const r = f.r === 'd' ? 'd' : f.r === 'w' ? (f.wd.length === 7 ? 'd' : [...f.wd].sort()) : null;
+    const changedKind = !!r !== !!f.wasRt;
+    const steps = f.s.filter((x) => x.n && x.n.trim()).map((x) => {
+      const o = { n: x.n.trim() };
+      if (x.d) o.d = x.d;
+      if (x.ok && !changedKind) o.ok = x.ok; // en changeant de type, les étapes repartent décochées
+      return o;
+    });
+    const auto = f.dAuto && stepsSum(steps) > 0;
+    const meta = { d: auto ? 0 : f.d, u: f.u, i: f.i, t: f.t, s: steps, r, m: r ? f.m : null };
+    if (r) { meta.day = null; meta.done = null; if (!f.wasRt) meta.h = null; }
+    else { meta.day = f.day; meta.h = null; }
+    if (s.uid) {
+      const ch = { summary: f.summary, notes: f.notes, meta };
+      if (r && !f.wasRt) ch.done = false; // une routine ne passe jamais à « terminé » dans HA
+      this._update(s.uid, ch);
+      if (changedKind) this._toast(r ? '🔁 C’est maintenant une routine' : '🌱 Ce n’est plus une routine');
+    } else { this._add(f.summary.trim(), meta, f.notes); this._toast(r ? '🔁 Routine ajoutée' : '🌱 Ajoutée'); }
     this._sheet = null;
     this._render();
   }
@@ -452,7 +649,7 @@ class DayDayDayCard extends HTMLElement {
     const el = e.target.closest('.task[data-uid]');
     if (!el || e.target.closest('[data-act]') || el.classList.contains('ghost') || (e.button && e.button > 0)) return;
     const mouse = e.pointerType === 'mouse';
-    this._press = { el, uid: el.dataset.uid, x: e.clientX, y: e.clientY, mouse };
+    this._press = { el, uid: el.dataset.uid, day: el.dataset.day || null, x: e.clientX, y: e.clientY, mouse };
     if (!mouse) this._press.timer = setTimeout(() => this._startDrag(this._press.x, this._press.y), 380);
     window.addEventListener('pointermove', this._onPointerMove, { passive: false });
     window.addEventListener('pointerup', this._onPointerUp);
@@ -490,7 +687,7 @@ class DayDayDayCard extends HTMLElement {
     root.appendChild(ghost);
     p.el.classList.add('dragging');
     root.classList.add('is-dragging');
-    this._drag = { uid: p.uid, ghost, ox: x - r.left, oy: y - r.top, rr, x, y, target: null };
+    this._drag = { uid: p.uid, from: p.day, ghost, ox: x - r.left, oy: y - r.top, rr, x, y, target: null };
     if (navigator.vibrate) navigator.vibrate(15);
     this._moveDrag(x, y);
     const loop = () => { if (!this._drag) return; this._autoScroll(); requestAnimationFrame(loop); };
@@ -528,8 +725,12 @@ class DayDayDayCard extends HTMLElement {
     const root = this.shadowRoot.querySelector('.wrap'); if (root) root.classList.remove('is-dragging');
     this._drag = null;
     this._justDragged = true; setTimeout(() => { this._justDragged = false; }, 80);
-    if (tgt) {
-      const t = normItem(this._raw(d.uid));
+    const it = this._raw(d.uid);
+    if (tgt && it && normItem(it).rt) {
+      // une routine revient toute seule : on ne la déplace pas
+      if (!(tgt.dataset.drop === 'day' && tgt.dataset.day === d.from)) this._toast('🔁 C’est une routine, elle revient toute seule. Pour changer ses jours : ouvre-la, puis ✏️ Modifier.');
+    } else if (tgt && it) {
+      const t = normItem(it);
       if (tgt.dataset.drop === 'day' && tgt.dataset.day !== ymd(addDays(new Date(), -1))) {
         if (t.day !== tgt.dataset.day || t.done) { this._plan(d.uid, tgt.dataset.day); if (navigator.vibrate) navigator.vibrate(10); }
       } else if (tgt.dataset.drop === 'stock' && !t.done) this._plan(d.uid, null);
@@ -542,7 +743,7 @@ class DayDayDayCard extends HTMLElement {
   _toast(msg) {
     this._toastMsg = msg;
     clearTimeout(this._toastT);
-    this._toastT = setTimeout(() => { this._toastMsg = null; const t = this.shadowRoot.querySelector('.toast'); if (t) t.classList.remove('show'); }, 2600);
+    this._toastT = setTimeout(() => { this._toastMsg = null; const t = this.shadowRoot.querySelector('.toast'); if (t) t.classList.remove('show'); }, Math.max(2600, msg.length * 55));
     const t = this.shadowRoot.querySelector('.toast');
     if (t) { t.textContent = msg; t.classList.add('show'); }
   }
@@ -561,21 +762,58 @@ class DayDayDayCard extends HTMLElement {
     return t.t.slice(1).map((id) => this._tagMap[id]).filter(Boolean).map((g) => `<span class="mini" title="${esc(g.label)}">${g.icon}</span>`).join('');
   }
 
+  _momentOf(t) { return JD_MOMENTS.find((x) => x.id === t.m) || null; }
+
+  _allDoneHtml(t) {
+    const dAttr = t.rday ? ` data-day="${t.rday}"` : '';
+    return `<div class="alldone"><span>🎉 Tout est coché ! On la marque comme faite ?</span>
+      <span class="ad-btns"><button class="btn" data-act="all-done" data-uid="${esc(t.uid)}"${dAttr}>✓ Oui</button><button class="linkbtn" data-act="all-no">Pas encore</button></span></div>`;
+  }
+
+  /* opts.compact : carte d'hier · opts.list : liste « Mes routines » */
   _taskHtml(t, opts = {}) {
     const g = this._tagMap[t.t[0]];
     const col = g ? g.color : '#D8D2E8';
-    const frac = Math.min(1, (t.d || 0) / 60);
-    const subs = t.s.length ? `<span class="subs">${t.s.filter((x) => x.ok).length}/${t.s.length}</span>` : '';
+    const frac = Math.min(1, (t.dur || 0) / 60);
+    const dAttr = t.rday ? ` data-day="${t.rday}"` : '';
+    const key = `${t.uid}|${t.rday || ''}`;
+    const nOk = t.s.filter((x) => stepOk(t, x)).length;
+    const canOpen = t.s.length && !opts.compact && !opts.list;
+    const open = canOpen && this._ui.openSubs.has(key);
+    const subs = canOpen
+      ? `<button class="subs${open ? ' open' : ''}" data-act="sub-open" data-uid="${esc(t.uid)}"${dAttr} aria-expanded="${open}" aria-label="${open ? 'Replier' : 'Déplier'} les étapes">
+          <span>${nOk}/${t.s.length}</span><i class="sbar"><i style="width:${Math.round((nOk / t.s.length) * 100)}%"></i></i><span class="schev">›</span></button>`
+      : t.s.length && opts.list ? `<span class="subs">${t.s.length} étape${t.s.length > 1 ? 's' : ''}</span>` : '';
     const prio = t.u && t.i ? '<span class="prio">priorité</span>' : t.i ? '<span class="prio soft">important</span>' : t.u ? '<span class="prio soft">urgent</span>' : '';
-    const running = this._timer && this._timer.uid === t.uid ? ' running' : '';
-    return `<div class="task${t.done ? ' done' : ''}${running}" data-uid="${esc(t.uid)}" style="--c:${col}">
-      <button class="check" data-act="toggle" data-uid="${esc(t.uid)}" aria-label="${t.done ? 'Décocher' : 'Marquer comme fait'}">${t.done ? '✓' : ''}</button>
-      <div class="tbody">
-        <div class="tname">${g ? `<span class="ticon">${g.icon}</span>` : ''}${esc(t.summary)}</div>
-        ${opts.compact ? '' : `<div class="tmeta">${prio}${this._tagChips(t)}${subs}</div>`}
+    const mo = this._momentOf(t);
+    const moment = t.rt && mo && !opts.list ? `<span class="mini" title="${esc(mo.label)}">${mo.icon}</span>` : '';
+    const rep = opts.list ? `<span class="rep">${esc(repLabel(t.r))}${mo ? ` · ${mo.icon} ${esc(mo.label.toLowerCase())}` : ''}</span>` : '';
+    const running = this._timerOn(t.uid, t.rday) ? ' running' : '';
+    const steps = open ? `<div class="isteps">${t.s.map((x, i) => `<button class="step${stepOk(t, x) ? ' ok' : ''}" data-act="sub-toggle" data-uid="${esc(t.uid)}" data-v="${i}"${dAttr}>
+        <span class="sbox">${stepOk(t, x) ? '✓' : ''}</span><span class="sn">${esc(x.n)}</span>${x.d ? `<span class="sd">${fmtDur(x.d)}</span>` : ''}</button>`).join('')}</div>` : '';
+    const prompt = this._allDone === key && !t.done && !opts.list ? this._allDoneHtml(t) : '';
+    const check = opts.list
+      ? '<span class="rico" aria-hidden="true">🔁</span>'
+      : `<button class="check" data-act="toggle" data-uid="${esc(t.uid)}"${dAttr} aria-label="${t.done ? 'Décocher' : 'Marquer comme fait'}">${t.done ? '✓' : ''}</button>`;
+    return `<div class="task${t.done ? ' done' : ''}${running}${t.rt && !opts.list ? ' rt' : ''}" data-uid="${esc(t.uid)}"${dAttr} style="--c:${col}">
+      <div class="trow">
+        ${check}
+        <div class="tbody">
+          <div class="tname">${g ? `<span class="ticon">${g.icon}</span>` : ''}${esc(t.summary)}</div>
+          ${opts.compact ? '' : `<div class="tmeta">${rep}${prio}${moment}${this._tagChips(t)}${subs}</div>`}
+        </div>
+        ${t.dur ? `<div class="dur" style="--p:${frac}"><i></i><span>${fmtDur(t.dur)}</span></div>` : ''}
       </div>
-      ${t.d ? `<div class="dur" style="--p:${frac}"><i></i><span>${fmtDur(t.d)}</span></div>` : ''}
+      ${steps}${prompt}
     </div>`;
+  }
+
+  /* le texte d'une journée vide propose toujours une action visible à l'écran */
+  _emptyHint(isT, m) {
+    const tail = isT ? ', ou laisse la journée respirer.' : '';
+    if (!this._stockIsOpen()) return `Ouvre la réserve pour choisir une tâche${tail}<br><button class="linkbtn emptybtn" data-act="stock-open">🧺 Ouvrir la réserve</button>`;
+    if (m.stock.length) return `Glisse une tâche ici${tail}`;
+    return `Ajoute une tâche avec ＋${tail}`;
   }
 
   _dayHtml(k, m, i) {
@@ -584,8 +822,9 @@ class DayDayDayCard extends HTMLElement {
     const d = parseYmd(k);
     const dateS = `${JD_DAYS_S[d.getDay()]} ${d.getDate()} ${JD_MONTHS_S[d.getMonth()]}`;
     const evMin = day.events.reduce((s, e) => s + e._min, 0);
-    const tasksLeft = day.tasks.filter((t) => !t.done);
-    const tMin = (isY ? day.tasks : day.tasks).reduce((s, t) => s + (t.d || 0), 0);
+    const all = [...day.routines, ...day.tasks];
+    const tasksLeft = all.filter((t) => !t.done);
+    const tMin = all.reduce((s, t) => s + (t.dur || 0), 0);
     const total = evMin + tMin;
     const cap = this._config.day_capacity_hours * 60;
     const ratio = cap ? total / cap : 0;
@@ -612,21 +851,24 @@ class DayDayDayCard extends HTMLElement {
       const end = new Date(m.now); end.setHours(endH, 0, 0, 0);
       const left = (end - m.now) / 60000;
       nowLine = left > 0
-        ? `<div class="nowline"><span>⏳ Il est ${hhmm(m.now)}, environ ${fmtDur(Math.round(left / 15) * 15)} avant ${endH} h${tasksLeft.length ? ` · ${fmtDur(tasksLeft.reduce((s, t) => s + (t.d || 0), 0))} de tâches prévues` : ''}</span></div>`
+        ? `<div class="nowline"><span>⏳ Il est ${hhmm(m.now)}, environ ${fmtDur(Math.round(left / 15) * 15)} avant ${endH} h${tasksLeft.length ? ` · ${fmtDur(tasksLeft.reduce((s, t) => s + (t.dur || 0), 0))} de tâches prévues` : ''}</span></div>`
         : `<div class="nowline"><span>🌙 La journée est finie, tout le reste peut attendre.</span></div>`;
     }
 
-    let body;
+    let body, nDone = 0;
     if (isY) {
-      const done = day.tasks.filter((t) => t.done);
+      const done = all.filter((t) => t.done);
+      nDone = done.length;
       body = done.length ? done.map((t) => this._taskHtml(t, { compact: true })).join('') : '<div class="empty soft">Rien de coché, et c’est ok.</div>';
     } else {
-      body = day.tasks.length ? day.tasks.map((t) => this._taskHtml(t)).join('')
-        : `<div class="empty">${isT ? 'Glisse une tâche ici, ou laisse la journée respirer.' : 'Glisse une tâche ici'}</div>`;
+      const rz = day.routines.length
+        ? `<div class="rzone"><div class="rlabel">🔁 Routines</div>${day.routines.map((t) => this._taskHtml(t)).join('')}</div>` : '';
+      body = rz + (day.tasks.length ? day.tasks.map((t) => this._taskHtml(t)).join('')
+        : `<div class="empty${day.routines.length ? ' slim' : ''}">${this._emptyHint(isT, m)}</div>`);
     }
 
     const footer = isY
-      ? `<footer><div class="total">${day.tasks.filter((t) => t.done).length || 'Aucune'} chose${day.tasks.filter((t) => t.done).length > 1 ? 's' : ''} faite${day.tasks.filter((t) => t.done).length > 1 ? 's' : ''} ✨</div></footer>`
+      ? `<footer><div class="total">${nDone || 'Aucune'} chose${nDone > 1 ? 's' : ''} faite${nDone > 1 ? 's' : ''} ✨</div></footer>`
       : `<footer>
           <div class="total">≈ ${fmtDur(total)}</div>
           <div class="split">${evMin ? `${fmtDur(evMin)} d’agenda · ` : ''}${fmtDur(tMin)} de tâches</div>
@@ -645,14 +887,18 @@ class DayDayDayCard extends HTMLElement {
   }
 
   _stockHtml(m) {
-    const open = this._ui.stockOpen;
+    const open = this._stockIsOpen();
     const n = m.stock.length;
-    const head = `<button class="stock-head" data-act="stock" data-drop="stock">
+    const head = `<button class="stock-head" data-act="stock" data-drop="stock" aria-expanded="${open}">
         <span class="sh-ico">🧺</span>
         <span class="sh-txt"><b>La réserve</b><small>${open ? (n ? `${n} tâche${n > 1 ? 's' : ''} en attente, sans pression` : 'Vide pour l’instant') : 'Fermée pour ne pas encombrer la tête. Ouvre-la quand tu cherches une idée.'}</small></span>
         <span class="chev${open ? ' up' : ''}">›</span>
       </button>`;
-    if (!open) return `<section class="stock">${head}<div class="stock-actions"><button class="btn ghostbtn" data-act="new">＋ Nouvelle tâche</button></div></section>`;
+    const actions = `<div class="stock-actions">
+        <button class="btn soft" data-act="pick">🎲 Je ne sais pas par où commencer</button>
+        <button class="btn ghostbtn" data-act="new">＋ Nouvelle tâche</button>
+      </div>`;
+    if (!open) return `<section class="stock">${head}${actions}</section>`;
     const list = this._filteredStock(m.stock);
     const hasF = this._ui.preset || Object.keys(this._ui.tagFilter).length;
     const presets = JD_PRESETS.map((p) => `<button class="chip${this._ui.preset === p.id ? ' on' : ''}" data-act="preset" data-v="${p.id}">${p.label}</button>`).join('');
@@ -666,11 +912,17 @@ class DayDayDayCard extends HTMLElement {
       ['Urgent', list.filter((t) => prioScore(t) === 2)],
       ['Quand tu veux', list.filter((t) => prioScore(t) === 3)],
     ].filter((g) => g[1].length);
+    const nr = m.routines.length;
+    const rtOpen = this._ui.rtOpen;
+    const routines = `<div class="rtsec">
+        <button class="rt-head" data-act="rt-open" aria-expanded="${rtOpen}"><span>🔁 <b>Mes routines</b> <small>${nr ? `${nr}` : 'aucune pour l’instant'}</small></span><span class="chev${rtOpen ? ' up' : ''}">›</span></button>
+        ${rtOpen ? `<div class="rt-list">
+          ${nr ? m.routines.map((t) => this._taskHtml(t, { list: true })).join('') : '<div class="empty soft">Une routine revient toute seule les jours choisis, sans s’accumuler.</div>'}
+          <div><button class="btn ghostbtn" data-act="new" data-rt="1">＋ Nouvelle routine</button></div>
+        </div>` : ''}
+      </div>`;
     return `<section class="stock open">${head}
-      <div class="stock-actions">
-        <button class="btn soft" data-act="pick">🎲 Je ne sais pas par où commencer</button>
-        <button class="btn ghostbtn" data-act="new">＋ Nouvelle tâche</button>
-      </div>
+      ${actions}
       <div class="flabel">Listes toutes prêtes</div>
       <div class="chips">${presets}</div>
       ${this._ui.moreF || Object.keys(this._ui.tagFilter).length
@@ -681,16 +933,34 @@ class DayDayDayCard extends HTMLElement {
         ${groups.length ? groups.map(([lbl, ts]) => `<div class="glabel">${lbl}</div>${ts.map((t) => this._taskHtml(t)).join('')}`).join('')
           : `<div class="empty">${n ? 'Aucune tâche ne correspond à ces filtres.' : 'Rien en réserve. Profite 🌿'}</div>`}
       </div>
+      ${routines}
     </section>`;
   }
 
   _timerHtml() {
     const tm = this._timer; if (!tm) return '';
     const it = this._raw(tm.uid);
-    const t = it ? normItem(it) : null;
+    let t = it ? normItem(it) : null;
+    const day = tm.day || ymd(new Date());
+    if (t && t.rt) t = routineOn(t, day);
+    const dAttr = t && t.rt ? ` data-day="${day}"` : '';
     const left = this._timerLeft();
     const g = t && this._tagMap[t.t[0]];
-    const steps = t && t.s.length ? `<div class="tsteps">${t.s.map((s, i) => `<button class="step${s.ok ? ' ok' : ''}" data-act="sub-toggle" data-uid="${esc(t.uid)}" data-v="${i}"><span class="sbox">${s.ok ? '✓' : ''}</span>${esc(s.n)}</button>`).join('')}</div>` : '';
+    let steps = '';
+    if (t && t.s.length) {
+      const pinned = tm.step !== null && tm.step !== undefined && t.s[tm.step] && !stepOk(t, t.s[tm.step]) ? tm.step : -1;
+      const cur = pinned >= 0 ? pinned : t.s.findIndex((x) => !stepOk(t, x));
+      const remaining = t.s.filter((x) => !stepOk(t, x)).length;
+      if (cur >= 0) {
+        const x = t.s[cur];
+        steps = `<div class="curstep">
+          <div class="cs-k">Étape ${cur + 1} sur ${t.s.length}</div>
+          <div class="cs-n">${esc(x.n)}${x.d ? ` <small>· ${fmtDur(x.d)}</small>` : ''}</div>
+          <button class="btn" data-act="step-next" data-v="${cur}">${remaining > 1 ? '✓ Étape suivante' : '✓ Dernière étape faite'}</button>
+        </div>`;
+      } else steps = '<div class="cs-all">🎉 Toutes les étapes sont faites !</div>';
+      steps += `<div class="tsteps dim">${t.s.map((x, i) => (i === cur ? '' : `<button class="step${stepOk(t, x) ? ' ok' : ''}" data-act="sub-toggle" data-uid="${esc(t.uid)}" data-v="${i}"${dAttr}><span class="sbox">${stepOk(t, x) ? '✓' : ''}</span>${esc(x.n)}</button>`)).join('')}</div>`;
+    }
     return `<section class="focusbox" style="--c:${g ? g.color : '#C9B4F2'}">
       <div class="ring" style="--p:${1 - left / tm.dur}"><div class="ring-in"><div class="ring-time">${Math.floor(left / 60000)}:${z2(Math.floor((left % 60000) / 1000))}</div><div class="ring-lbl">${tm.paused ? 'en pause' : left <= 0 ? 'terminé' : 'restant'}</div></div></div>
       <div class="fb-main">
@@ -698,7 +968,7 @@ class DayDayDayCard extends HTMLElement {
         <div class="fb-name">${g ? g.icon + ' ' : ''}${esc(t ? t.summary : 'Tâche')}</div>
         ${steps}
         <div class="fb-btns">
-          ${t && !t.done ? `<button class="btn" data-act="toggle" data-uid="${esc(t.uid)}">✓ Fini</button>` : ''}
+          ${t && !t.done ? `<button class="btn${t.s.length && t.s.some((x) => !stepOk(t, x)) ? ' soft' : ''}" data-act="toggle" data-uid="${esc(t.uid)}"${dAttr}>✓ Fini</button>` : ''}
           <button class="btn soft" data-act="t-pause">${tm.paused ? '▶ Reprendre' : '⏸ Pause'}</button>
           <button class="btn soft" data-act="t-more">+5 min</button>
           <button class="btn ghostbtn" data-act="t-stop">Arrêter</button>
@@ -718,37 +988,74 @@ class DayDayDayCard extends HTMLElement {
     if (s.type === 'task') {
       const it = this._raw(s.uid);
       if (!it) { this._sheet = null; return ''; }
-      const t = normItem(it);
+      const base = normItem(it);
+      const day = s.day || m.today;
+      const t = base.rt ? routineOn(base, day) : base;
+      const dAttr = t.rt ? ` data-day="${day}"` : '';
+      const uidA = `data-uid="${esc(t.uid)}"`;
+      const skipped = t.rt && base.h[day] === 0;
+      const planned = !t.rt || occursOn(base, day);
+      const mo = this._momentOf(t);
       const tags = t.t.map((id) => this._tagMap[id]).filter(Boolean).map((g) => `<span class="pill" style="--c:${g.color}">${g.icon} ${esc(g.label)}</span>`).join('');
-      const subs = `<div class="flabel">Petites étapes</div>
-        <div class="subs-list">${t.s.map((x, i) => `<div class="subrow"><button class="step${x.ok ? ' ok' : ''}" data-act="sub-toggle" data-uid="${esc(t.uid)}" data-v="${i}"><span class="sbox">${x.ok ? '✓' : ''}</span>${esc(x.n)}</button><button class="x" data-act="sub-del" data-uid="${esc(t.uid)}" data-v="${i}" aria-label="Supprimer l'étape">×</button></div>`).join('')}</div>
-        <div class="subadd"><input class="sub-input" placeholder="Ajouter une étape…" /><button class="btn soft" data-act="sub-add" data-uid="${esc(t.uid)}">Ajouter</button></div>
-        ${this._config.ai_task_entity ? `<button class="btn soft wide" data-act="ai" data-uid="${esc(t.uid)}" ${s.aiBusy ? 'disabled' : ''}>${s.aiBusy ? '✨ Je réfléchis…' : '✨ Découpe-moi ça en petites étapes'}</button>` : ''}`;
-      const fdur = t.d || 25;
+      const key = `${t.uid}|${t.rt ? day : ''}`;
+      const subs = `<div class="flabel">Petites étapes${t.rt ? ' <small>(décochées chaque jour)</small>' : ''}</div>
+        <div class="subs-list">${t.s.map((x, i) => `<div class="subrow">
+          <button class="step${stepOk(t, x) ? ' ok' : ''}" data-act="sub-toggle" ${uidA} data-v="${i}"${dAttr}><span class="sbox">${stepOk(t, x) ? '✓' : ''}</span><span class="sn">${esc(x.n)}</span>${x.d ? `<span class="sd">${fmtDur(x.d)}</span>` : ''}</button>
+          ${!t.done && !stepOk(t, x) ? `<button class="x play" data-act="timer" ${uidA} data-v="${x.d || 10}" data-step="${i}"${dAttr} aria-label="Minuteur sur cette étape" title="Minuteur sur cette étape">▶</button>` : ''}
+          <button class="x" data-act="sub-del" ${uidA} data-v="${i}" aria-label="Supprimer l'étape">×</button></div>`).join('')}</div>
+        ${this._allDone === key && !t.done ? this._allDoneHtml({ ...t, rday: t.rt ? day : null }) : ''}
+        <div class="subadd"><input class="sub-input" placeholder="Ajouter une étape…" /><button class="btn soft" data-act="sub-add" ${uidA}>Ajouter</button></div>
+        ${this._config.ai_task_entity ? `<button class="btn soft wide" data-act="ai" ${uidA} ${s.aiBusy ? 'disabled' : ''}>${s.aiBusy ? '✨ Je réfléchis…' : '✨ Découpe-moi ça en petites étapes'}</button>` : ''}`;
+      const fdur = t.dur || 25;
+      const canDo = !t.done && !skipped && planned;
+      let acts;
+      if (t.rt) {
+        acts = skipped
+          ? `<button class="btn" data-act="unskip" ${uidA}${dAttr}>↺ Finalement, je la garde</button>`
+          : planned ? `<button class="btn" data-act="done" ${uidA}${dAttr}>${t.done ? '↺ Pas faite' : '✓ Fait'}</button>
+             ${!t.done && day >= m.today ? `<button class="btn soft" data-act="skip" ${uidA}${dAttr}>🙅 ${day === m.today ? 'Pas aujourd’hui' : 'Pas ce jour-là'}</button>` : ''}` : '';
+      } else acts = `<button class="btn" data-act="done" ${uidA}>${t.done ? '↺ Pas finie' : '✓ Fait'}</button>`;
       inner = `
-        ${s.suggested ? '<div class="suggest">Et si tu commençais par celle-ci ? Petite et utile.</div>' : ''}
+        ${s.suggested ? `<div class="suggest">${t.rt ? 'Et si tu commençais par cette routine ?' : 'Et si tu commençais par celle-ci ? Petite et utile.'}</div>` : ''}
         <div class="sh-title">${esc(t.summary)}</div>
-        <div class="sh-meta">${t.d ? `<span class="pill">⏱ ${fmtDur(t.d)}</span>` : ''}${t.u ? '<span class="pill">⚡ urgent</span>' : ''}${t.i ? '<span class="pill">⭐ important</span>' : ''}${tags}</div>
+        <div class="sh-meta">${t.rt ? `<span class="pill">🔁 ${esc(repLabel(t.r))}${mo ? ` · ${mo.icon} ${esc(mo.label.toLowerCase())}` : ''}</span>` : ''}${t.dur ? `<span class="pill">⏱ ${fmtDur(t.dur)}${t.dAuto ? ' (somme des étapes)' : ''}</span>` : ''}${t.u ? '<span class="pill">⚡ urgent</span>' : ''}${t.i ? '<span class="pill">⭐ important</span>' : ''}${tags}</div>
         ${t.notes ? `<div class="notes">${esc(t.notes)}</div>` : ''}
-        ${!t.done ? `<div class="flabel">Quand ?</div><div class="chips">${dayChips(t.day && t.day >= m.today ? t.day : null, 'plan', t.uid)}</div>` : ''}
-        ${!t.done ? `<div class="flabel">Se concentrer</div><div class="chips">
-            <button class="chip focuschip" data-act="timer" data-uid="${esc(t.uid)}" data-v="${fdur}">▶ ${fmtDur(fdur)}</button>
-            ${[10, 25, 45].filter((x) => x !== fdur).map((x) => `<button class="chip" data-act="timer" data-uid="${esc(t.uid)}" data-v="${x}">${x} min</button>`).join('')}
+        ${t.rt ? `<div class="rinfo">${skipped ? `Mise de côté ${day === m.today ? 'aujourd’hui' : 'ce jour-là'}, sans souci. ` : !planned ? `Pas prévue ${day === m.today ? 'aujourd’hui' : 'ce jour-là'}. ` : day !== m.today ? `Pour ${this._dayLabel(day).toLowerCase()}. ` : ''}Elle revient toute seule les jours choisis. Pour les changer : ✏️ Modifier.</div>` : ''}
+        ${!t.rt && !t.done ? `<div class="flabel">Quand ?</div><div class="chips">${dayChips(t.day && t.day >= m.today ? t.day : null, 'plan', t.uid)}</div>` : ''}
+        ${canDo ? `<div class="flabel">Se concentrer</div><div class="chips">
+            <button class="chip focuschip" data-act="timer" ${uidA} data-v="${fdur}"${dAttr}>▶ ${fmtDur(fdur)}</button>
+            ${[10, 25, 45].filter((x) => x !== fdur).map((x) => `<button class="chip" data-act="timer" ${uidA} data-v="${x}"${dAttr}>${x} min</button>`).join('')}
           </div>` : ''}
         ${subs}
         <div class="sh-actions">
-          <button class="btn" data-act="done" data-uid="${esc(t.uid)}">${t.done ? '↺ Pas finie' : '✓ Fait'}</button>
-          <button class="btn soft" data-act="edit" data-uid="${esc(t.uid)}">✏️ Modifier</button>
-          <button class="btn ${s.confirmDel ? 'danger' : 'ghostbtn'}" data-act="del" data-uid="${esc(t.uid)}">${s.confirmDel ? 'Vraiment supprimer ?' : '🗑'}</button>
+          ${acts}
+          <button class="btn soft" data-act="edit" ${uidA}>✏️ Modifier</button>
+          <button class="btn ${s.confirmDel ? 'danger' : 'ghostbtn'}" data-act="del" ${uidA}>${s.confirmDel ? 'Vraiment supprimer ?' : '🗑'}</button>
         </div>`;
     } else if (s.type === 'form') {
       const f = s.form;
+      const sum = stepsSum(f.s);
+      const autoOn = f.dAuto && sum > 0;
+      const stepRows = f.s.map((x, i) => `<div class="frow">
+          <input class="field sm" data-f="step-n" data-i="${i}" value="${esc(x.n)}" aria-label="Étape ${i + 1}" />
+          <label class="chip minin sm"><input type="number" min="1" max="600" data-f="step-d" data-i="${i}" value="${x.d || ''}" placeholder="–" aria-label="Durée de l'étape en minutes" /> min</label>
+          <button class="x" data-act="f-sup" data-v="${i}" ${i === 0 ? 'disabled' : ''} aria-label="Monter">↑</button>
+          <button class="x" data-act="f-sdown" data-v="${i}" ${i === f.s.length - 1 ? 'disabled' : ''} aria-label="Descendre">↓</button>
+          <button class="x" data-act="f-sdel" data-v="${i}" aria-label="Supprimer l'étape">×</button>
+        </div>`).join('');
+      const kind = f.r ? 'routine' : 'tâche';
       inner = `
-        <div class="sh-title">${s.uid ? 'Modifier la tâche' : 'Nouvelle tâche'}</div>
+        <div class="sh-title">${s.uid ? `Modifier la ${kind}` : `Nouvelle ${kind}`}</div>
         <input class="field" data-f="summary" placeholder="Quoi ? (ex. rentrer du bois)" value="${esc(f.summary)}" />
         <div class="flabel">Durée à peu près</div>
-        <div class="chips">${JD_DURATIONS.map((d) => `<button class="chip${f.d === d ? ' on' : ''}" data-act="f-dur" data-v="${d}">${fmtDur(d)}</button>`).join('')}
-          <label class="chip minin"><input type="number" min="1" max="600" data-f="dmin" value="${JD_DURATIONS.includes(f.d) ? '' : f.d}" placeholder="autre" /> min</label></div>
+        <div class="chips">${sum ? `<button class="chip${autoOn ? ' on' : ''}" data-act="f-dauto">Σ Somme des étapes · ${fmtDur(sum)}</button>` : ''}
+          ${JD_DURATIONS.map((d) => `<button class="chip${!autoOn && f.d === d ? ' on' : ''}" data-act="f-dur" data-v="${d}">${fmtDur(d)}</button>`).join('')}
+          <label class="chip minin"><input type="number" min="1" max="600" data-f="dmin" value="${autoOn || JD_DURATIONS.includes(f.d) ? '' : f.d}" placeholder="autre" /> min</label></div>
+        ${sum ? `<div class="fnote">${autoOn ? `La durée est la somme des étapes (${fmtDur(sum)}).` : `Durée fixée à la main : elle passe avant la somme des étapes (${fmtDur(sum)}).`}</div>` : ''}
+        <div class="flabel">Étapes <small>(facultatif, une durée par étape si tu veux)</small></div>
+        <div class="fsteps">${stepRows}</div>
+        <div class="subadd"><input class="field" data-f="newstep" placeholder="${f.s.length ? 'Étape suivante…' : 'Première petite étape…'}" value="${esc(f.newStep)}" /><button class="btn soft" data-act="f-sadd">Ajouter</button></div>
+        ${this._config.ai_task_entity ? `<button class="btn soft wide" data-act="ai" ${s.uid ? `data-uid="${esc(s.uid)}"` : ''} ${s.aiBusy ? 'disabled' : ''}>${s.aiBusy ? '✨ Je réfléchis…' : '✨ Découpe-moi ça en petites étapes'}</button>` : ''}
         <div class="flabel">Ça presse ?</div>
         <div class="chips">
           <button class="chip${f.u ? ' on' : ''}" data-act="f-u">⚡ Urgent</button>
@@ -756,8 +1063,17 @@ class DayDayDayCard extends HTMLElement {
         </div>
         <div class="flabel">Étiquettes</div>
         <div class="chips">${this._tags.map((g) => `<button class="chip tag${f.t.includes(g.id) ? ' with' : ''}" style="--c:${g.color}" data-act="f-tag" data-v="${g.id}">${g.icon} ${esc(g.label)}</button>`).join('')}</div>
-        <div class="flabel">Quand ?</div>
-        <div class="chips">${dayChips(f.day, 'f-day')}</div>
+        <div class="flabel">Répétition</div>
+        <div class="chips">
+          <button class="chip${!f.r ? ' on' : ''}" data-act="f-rep" data-v="">Jamais</button>
+          <button class="chip${f.r === 'd' ? ' on' : ''}" data-act="f-rep" data-v="d">Tous les jours</button>
+          <button class="chip${f.r === 'w' ? ' on' : ''}" data-act="f-rep" data-v="w">Certains jours</button>
+        </div>
+        ${f.r === 'w' ? `<div class="chips wd">${JD_WEEK.map((n) => `<button class="chip${f.wd.includes(n) ? ' on' : ''}" data-act="f-wd" data-v="${n}">${JD_DAYS_S[n]}</button>`).join('')}</div>` : ''}
+        ${f.r ? `<div class="flabel">Moment de la journée <small>(pour trier les routines)</small></div>
+          <div class="chips"><button class="chip${!f.m ? ' on' : ''}" data-act="f-mom" data-v="">Sans préférence</button>
+          ${JD_MOMENTS.map((x) => `<button class="chip${f.m === x.id ? ' on' : ''}" data-act="f-mom" data-v="${x.id}">${x.icon} ${x.label}</button>`).join('')}</div>`
+        : `<div class="flabel">Quand ?</div><div class="chips">${dayChips(f.day, 'f-day')}</div>`}
         <div class="flabel">Notes</div>
         <textarea class="field" data-f="notes" rows="2" placeholder="Un détail, un lien…">${esc(f.notes)}</textarea>
         <div class="sh-actions"><button class="btn" data-act="f-save">${s.uid ? 'Enregistrer' : 'Ajouter'}</button><button class="btn ghostbtn" data-act="close">Annuler</button></div>`;
@@ -776,7 +1092,7 @@ class DayDayDayCard extends HTMLElement {
     const sheetScroll = prevSheet ? prevSheet.scrollTop : 0;
     const subVal = sr.querySelector('.sub-input') ? sr.querySelector('.sub-input').value : '';
     const ae = sr.activeElement;
-    const keepFocus = ae && (ae.dataset && ae.dataset.f ? `[data-f="${ae.dataset.f}"]` : ae.classList && ae.classList.contains('sub-input') ? '.sub-input' : null);
+    const keepFocus = ae && (ae.dataset && ae.dataset.f ? `[data-f="${ae.dataset.f}"]${ae.dataset.i !== undefined ? `[data-i="${ae.dataset.i}"]` : ''}` : ae.classList && ae.classList.contains('sub-input') ? '.sub-input' : null);
     const caret = keepFocus && typeof ae.selectionStart === 'number' ? ae.selectionStart : null;
 
     if (!document.getElementById('ddd-font')) {
@@ -809,9 +1125,7 @@ class DayDayDayCard extends HTMLElement {
         ${this._timerHtml()}
         ${eve}
         <div class="timeline${this._ui.focus ? ' solo' : ''}">${keys.map((k, i) => this._dayHtml(k, m, i)).join('')}</div>
-        ${this._ui.focus
-          ? `<div class="solo-hint"><button class="btn soft" data-act="pick">🎲 Je ne sais pas par où commencer</button></div>`
-          : this._stockHtml(m)}
+        ${this._stockHtml(m)}
         ${this._sheetHtml(m)}`;
     }
 
@@ -830,6 +1144,11 @@ class DayDayDayCard extends HTMLElement {
         });
         this._scrollTo = null; this._firstScroll = false;
       } else if (prevScroll !== null) tl.scrollLeft = prevScroll;
+    }
+    if (this._scrollStock) {
+      this._scrollStock = false;
+      const st = sr.querySelector('.stock');
+      if (st) requestAnimationFrame(() => st.scrollIntoView({ behavior: 'smooth', block: 'start' }));
     }
     const sh = sr.querySelector('.sheet');
     if (sh && prevSheet) sh.scrollTop = sheetScroll;
@@ -902,8 +1221,9 @@ button { font:inherit; color:inherit; cursor:pointer; border:none; background:no
 .loadmsg { font-size:12.5px; font-weight:700; color:var(--mute); margin-top:5px; }
 
 /* tâches */
-.task { display:flex; align-items:center; gap:10px; padding:9px 10px; border-radius:16px; background:color-mix(in srgb, var(--c) 26%, var(--card));
+.task { display:block; padding:9px 10px; border-radius:16px; background:color-mix(in srgb, var(--c) 26%, var(--card));
   user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; touch-action:manipulation; cursor:grab; transition:opacity .2s, transform .15s; }
+.trow { display:flex; align-items:center; gap:10px; }
 .task:active { transform:scale(.985); }
 .task.done { opacity:.55; }
 .task.done .tname { text-decoration:line-through; text-decoration-thickness:2px; }
@@ -918,7 +1238,35 @@ button { font:inherit; color:inherit; cursor:pointer; border:none; background:no
 .mini { font-size:12px; }
 .prio { font-size:10.5px; font-weight:900; text-transform:uppercase; letter-spacing:.4px; background:var(--ink); color:var(--card); padding:1px 7px; border-radius:99px; }
 .prio.soft { background:var(--card); color:var(--ink); }
-.subs { font-size:11px; font-weight:900; color:var(--mute); background:var(--card); padding:1px 7px; border-radius:99px; }
+.subs { display:inline-flex; align-items:center; gap:5px; font-size:11px; font-weight:900; color:var(--mute); background:var(--card); padding:2px 8px; border-radius:99px; }
+button.subs { padding:3px 9px; min-height:22px; }
+.sbar { display:block; width:30px; height:5px; border-radius:9px; background:var(--soft); overflow:hidden; }
+.sbar i { display:block; height:100%; background:var(--ok); border-radius:9px; }
+.schev { display:inline-block; transform:rotate(90deg); transition:transform .2s; font-size:13px; }
+.subs.open .schev { transform:rotate(-90deg); }
+.isteps { display:flex; flex-direction:column; gap:1px; margin:6px 0 0 36px; padding-top:5px; border-top:1px dashed color-mix(in srgb, var(--c) 60%, var(--line)); }
+.isteps .step { font-size:13.5px; padding:5px 0; min-height:32px; }
+.sn { flex:1; min-width:0; }
+.sd { font-size:11px; font-weight:900; color:var(--mute); white-space:nowrap; }
+.alldone { margin:8px 0 0; padding:9px 11px; border-radius:14px; background:var(--card); font-weight:800; font-size:13.5px; display:flex; flex-direction:column; gap:7px; animation:pop .45s cubic-bezier(.2,.9,.3,1.4); }
+.ad-btns { display:flex; align-items:center; gap:12px; }
+.ad-btns .btn { padding:7px 14px; font-size:13px; }
+@keyframes pop { from { transform:scale(.9); opacity:0; } }
+/* routines */
+.rzone { display:flex; flex-direction:column; gap:5px; padding:7px; border-radius:18px; background:var(--soft); }
+.rlabel { font-size:11.5px; font-weight:900; color:var(--mute); text-transform:uppercase; letter-spacing:.5px; padding:0 4px; }
+.task.rt { padding:7px 9px; background:color-mix(in srgb, var(--c) 16%, var(--card)); }
+.task.rt .tname { font-size:14px; }
+.rico { flex:0 0 auto; width:26px; text-align:center; font-size:15px; }
+.rep { font-size:11.5px; font-weight:800; color:var(--mute); }
+.rtsec { margin-top:14px; border-top:1px solid var(--line); padding-top:6px; }
+.rt-head { width:100%; display:flex; justify-content:space-between; align-items:center; padding:8px 2px; text-align:left; font-size:15px; }
+.rt-head small { color:var(--mute); font-weight:700; font-size:12.5px; margin-left:4px; }
+.rt-head .chev { font-size:22px; }
+.rt-list { display:flex; flex-direction:column; gap:7px; padding:2px; }
+.rinfo { margin-top:10px; font-size:13px; font-weight:700; color:var(--mute); }
+.empty.slim { padding:9px 10px; font-size:12.5px; }
+.emptybtn { margin-top:6px; font-size:13.5px; padding:4px 6px; }
 .dur { flex:0 0 auto; display:flex; flex-direction:column; align-items:center; gap:2px; min-width:44px; }
 .dur i { width:20px; height:20px; border-radius:50%; background:conic-gradient(color-mix(in srgb, var(--c) 70%, var(--ink) 30%) calc(var(--p) * 360deg), var(--card) 0); border:2px solid var(--card); }
 .dur span { font-size:11px; font-weight:900; color:var(--mute); white-space:nowrap; }
@@ -961,7 +1309,6 @@ button { font:inherit; color:inherit; cursor:pointer; border:none; background:no
 .btn.danger { background:#D26A8E; }
 .btn.wide { width:100%; margin-top:8px; }
 .btn[disabled] { opacity:.6; }
-.solo-hint { display:flex; justify-content:center; padding:4px 18px; }
 
 /* invitation du soir */
 .eve { margin:0 18px 10px; padding:12px 14px; border-radius:20px; background:linear-gradient(135deg, #3F3A6B, #6D5B9E); color:#fff; display:flex; flex-direction:column; gap:8px; }
@@ -984,6 +1331,14 @@ button { font:inherit; color:inherit; cursor:pointer; border:none; background:no
 .fb-btns { display:flex; gap:6px; flex-wrap:wrap; }
 .fb-btns .btn { padding:7px 12px; font-size:13px; }
 .tsteps { display:flex; flex-direction:column; gap:3px; margin-bottom:8px; }
+.tsteps.dim { opacity:.6; }
+.tsteps.dim .step { font-size:13px; padding:2px 0; }
+.curstep { background:var(--card); border-radius:16px; padding:9px 11px; margin-bottom:8px; display:flex; flex-direction:column; gap:3px; align-items:flex-start; }
+.cs-k { font-size:11px; font-weight:900; text-transform:uppercase; letter-spacing:.5px; color:var(--mute); }
+.cs-n { font-weight:900; font-size:16px; line-height:1.25; }
+.cs-n small { color:var(--mute); font-weight:800; font-size:12.5px; }
+.curstep .btn { margin-top:5px; padding:7px 14px; font-size:13px; }
+.cs-all { font-weight:900; font-size:14px; margin-bottom:8px; }
 
 /* étapes */
 .step { display:flex; align-items:center; gap:8px; text-align:left; font-weight:700; font-size:14px; padding:4px 0; flex:1; }
@@ -991,7 +1346,16 @@ button { font:inherit; color:inherit; cursor:pointer; border:none; background:no
 .sbox { width:20px; height:20px; border-radius:7px; border:2px solid var(--mute); display:grid; place-items:center; font-size:12px; font-weight:900; flex:0 0 auto; }
 .step.ok .sbox { background:var(--ok); border-color:var(--ok); color:#fff; }
 .subrow { display:flex; align-items:center; gap:6px; }
-.x { width:28px; height:28px; border-radius:50%; color:var(--mute); font-size:18px; }
+.x { flex:0 0 auto; width:32px; height:32px; border-radius:50%; color:var(--mute); font-size:18px; }
+.x[disabled] { opacity:.25; cursor:default; }
+.x.play { font-size:13px; background:var(--accent-soft); color:var(--ink); }
+.fsteps { display:flex; flex-direction:column; gap:6px; }
+.frow { display:flex; align-items:center; gap:4px; }
+.field.sm { padding:8px 10px; min-width:0; }
+.minin.sm { padding:6px 8px; flex:0 0 auto; }
+.minin.sm input { width:38px; }
+.fnote { font-size:12.5px; font-weight:700; color:var(--mute); margin-top:6px; }
+.chips.wd { margin-top:6px; }
 .subadd { display:flex; gap:6px; margin-top:6px; }
 .sub-input, .field { flex:1; width:100%; box-sizing:border-box; border:2px solid var(--line); background:var(--bg); border-radius:14px; padding:10px 12px; font:inherit; font-weight:700; color:var(--ink); outline:none; }
 .sub-input:focus, .field:focus { border-color:var(--accent); }

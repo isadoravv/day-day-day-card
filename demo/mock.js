@@ -20,6 +20,15 @@
     T('Ranger le petit salon', { d: 30, t: ['maison', 'physique'], day: ymd(day(-1)), done: ymd(day(-1)) }, null, true),
     T('Envoyer le devis à Mme Martin', { d: 15, t: ['ordi', 'pro'], day: ymd(day(-1)), done: ymd(day(-1)) }, null, true),
     T('Préparer le matériel d’intervention', { d: 20, t: ['pro', 'physique'], day: ymd(day(2)) }),
+    // tâche découpée en étapes : pas de durée fixée, c'est la somme des étapes qui compte
+    T('Nettoyer la cuisine', { t: ['maison', 'physique'], day: ymd(day(0)), s: [
+      { n: 'Ranger', d: 10, ok: 1 }, { n: 'Faire la vaisselle', d: 15 }, { n: 'Sortir le compost' },
+      { n: 'Nettoyer les comptoirs', d: 5 }, { n: 'Nettoyer l’évier' },
+    ] }),
+    // routines : elles reviennent toutes seules, l'historique « h » garde les jours faits (1) ou sautés (0)
+    T('Sortir Freyja', { d: 30, t: ['sortie', 'physique'], r: 'd', m: 'matin', h: { [ymd(day(-1))]: 1 } }, 'Laisse, sacs, et une friandise dans la poche'),
+    T('Remettre du bois dans le poêle', { d: 5, t: ['maison'], r: 'd', m: 'soir' }),
+    T('Sortir les poubelles', { d: 5, t: ['maison'], r: [2], m: 'soir' }),
   ];
   let n = 0;
   const desc = (notes, meta) => (notes ? notes + '\n\n' : '') + 'ddd:' + JSON.stringify(meta);
